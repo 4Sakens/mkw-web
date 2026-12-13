@@ -1,11 +1,17 @@
 /*! coi-serviceworker - Guido Zuidhof, licensed under MIT (modified) */
 /* Service Worker: adds COOP/COEP headers + rewrites absolute paths for GitHub Pages subdir hosting. */
-/* v3 — adds runtime caching of static assets (HTML/JS/WASM) so repeat loads are instant. */
+/* v4 — cache-first for heavy immutable assets (WASM, blobs, pipeline DB), network-first for pages,
+   and game-data archives bypass the worker entirely so multi-GB downloads aren't piped through it. */
+
+// Bump when any cached asset (WASM/JS/blobs) changes, so clients drop the old copies.
+const CACHE = "mkw-static-v5";
+
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil(
   (async () => {
     const keys = await caches.keys();
     await Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)));
+    await self.clients.claim();
   })()
 ));
 
@@ -13,11 +19,6 @@ self.addEventListener("activate", (e) => e.waitUntil(
 // On GitHub Pages the site lives at /mkw-web/, so rewrite those to the correct subdir.
 const BASE = new URL("./", self.registration.scope).pathname;
 const REWRITE_PREFIXES = ["/blobs/", "/play/", "/game/"];
-
-// Runtime cache for static assets (HTML/JS/WASM/JSON blobs). Bump when asset URLs change.
-const CACHE = "mkw-static-v3";
-// Large data files that must always come from the network (release archives / user imports).
-const NO_CACHE_PREFIXES = ["/gamedata/", "/game/"];
 
 function rewriteUrl(url) {
   const u = new URL(url);
@@ -39,34 +40,47 @@ function withIsolationHeaders(response) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
+// Engine files (JS must match its WASM) and data blobs: cache-first, invalidated only by bumping CACHE.
+const isHeavyAsset = (path) => /\.(wasm|bin|db|pem)$/.test(path) || path.includes("/blobs/") || path.includes("/play/");
+
 self.addEventListener("fetch", (e) => {
-  if (e.request.cache === "only-if-cached" && e.request.mode !== "same-origin") return;
-  // Let cross-origin requests (e.g. GitHub Release downloads) pass through untouched.
-  const reqUrl = new URL(e.request.url);
+  const req0 = e.request;
+  if (req0.cache === "only-if-cached" && req0.mode !== "same-origin") return;
+  const reqUrl = new URL(req0.url);
+  // Cross-origin requests pass through untouched.
   if (reqUrl.origin !== self.location.origin) return;
+  // Game-data archives (hundreds of MB, ranged) go straight to the network: no SW copy, no cache.
+  if (reqUrl.pathname.includes("/gamedata/")) return;
 
-  const rewritten = rewriteUrl(e.request.url);
-  const req = rewritten !== e.request.url ? new Request(rewritten, e.request) : e.request;
-  const url = new URL(req.url);
-  const cacheable = req.method === "GET" && !NO_CACHE_PREFIXES.some((p) => url.pathname.startsWith(p));
+  const rewritten = rewriteUrl(req0.url);
+  const req = rewritten !== req0.url ? new Request(rewritten, req0) : req0;
+  const path = new URL(req.url).pathname;
+  const cacheable = req.method === "GET" && !req.headers.has("range") && !path.startsWith(BASE + "game/");
+  const networkFirst = req.mode === "navigate" || path.endsWith(".html") || path.endsWith("/") || path.endsWith(".index.json");
 
-  const respond = async () => {
-    if (cacheable) {
-      const cache = await caches.open(CACHE);
-      const cached = await cache.match(req);
-      if (cached) return cached;
-    }
+  const fromNetwork = async (cache) => {
     const response = await fetch(req);
     if (response.status === 0) return response;
     const wrapped = withIsolationHeaders(response);
-    if (cacheable) cache.put(req, wrapped.clone()).catch(() => {});
+    if (cache && response.ok) cache.put(req, wrapped.clone()).catch(() => {});
     return wrapped;
   };
 
-  e.respondWith(
-    respond().then(
-      (r) => r,
-      (err) => console.error(err)
-    )
-  );
+  const respond = async () => {
+    if (!cacheable) return fromNetwork(null);
+    const cache = await caches.open(CACHE);
+    if (networkFirst) {
+      try { return await fromNetwork(cache); }
+      catch (err) { const hit = await cache.match(req); if (hit) return hit; throw err; }
+    }
+    const hit = await cache.match(req);
+    if (hit) {
+      // Small scripts: serve instantly, refresh in the background. Heavy assets: versioned by CACHE.
+      if (!isHeavyAsset(path)) e.waitUntil(fromNetwork(cache).catch(() => {}));
+      return hit;
+    }
+    return fromNetwork(cache);
+  };
+
+  e.respondWith(respond());
 });

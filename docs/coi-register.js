@@ -6,23 +6,16 @@
 
   const reloaded = sessionStorage.getItem("coiReloadedBySelf");
   sessionStorage.removeItem("coiReloadedBySelf");
+  const reloadOnce = () => {
+    if (reloaded) return; // avoid loops if isolation still fails after one reload
+    sessionStorage.setItem("coiReloadedBySelf", "1");
+    location.reload();
+  };
 
+  // The worker claims open pages on activation, so this fires on the very first visit.
+  navigator.serviceWorker.addEventListener("controllerchange", reloadOnce);
   navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(
-    (reg) => {
-      if (reg.controller) {
-        if (!reloaded) {
-          sessionStorage.setItem("coiReloadedBySelf", "1");
-          location.reload();
-        }
-      } else {
-        reg.addEventListener("controllerchange", () => {
-          if (!reloaded) {
-            sessionStorage.setItem("coiReloadedBySelf", "1");
-            location.reload();
-          }
-        });
-      }
-    },
+    () => { if (navigator.serviceWorker.controller) reloadOnce(); },
     (err) => console.error("COI SW registration failed:", err)
   );
 })();
