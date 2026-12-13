@@ -9,7 +9,7 @@
 //   Progress lives in WiiCompiled/.mkw-stream, so a reload resumes where it left off.
 // Classic mode (fallback): stream the whole tar, extract it, then report 'ready'.
 //
-// In:  { type: 'start', base, cutscenes }
+// In:  { type: 'start', base, cutscenes, patches: { version, files } }  (see GAME_PATCHES in loader.js)
 // Out: { type: 'status', text } | { type: 'progress', loaded, total, phase } | { type: 'ready' }
 //      { type: 'waiting', n } | { type: 'done' } | { type: 'error', message }
 
@@ -75,6 +75,15 @@ async function fetchRange(url, start, end, onData) {
 // ── OPFS ──
 
 let root, wc, dvd;
+// Patched game files (path -> bytes). They replace the archive's bytes wherever that file is written.
+let overrides = new Map(), patchVersion = '';
+async function loadOverrides(base, patches) {
+  patchVersion = patches?.version || '';
+  await Promise.all((patches?.files || []).map(async (p) => {
+    try { const r = await fetch(new URL('patches/' + p, base)); if (r.ok) overrides.set(p, new Uint8Array(await r.arrayBuffer())); } catch {}
+  }));
+}
+const markPatched = () => (patchVersion ? writeText(dvd, '.patches', patchVersion) : null);
 const dirCache = new Map();
 async function dirFor(parts) {
   let dir = dvd, key = '';
@@ -172,6 +181,13 @@ async function streamMode(base, cutscenes) {
     saveState();
   }
 
+  // Patched files go in whole up front (same size as the originals, so block tracking is unaffected).
+  for (const [p, bytes] of overrides) {
+    const f = byPath.get(p);
+    if (!f || f.size !== bytes.length) { overrides.delete(p); continue; }
+    await withAccess(p, (ah) => { ah.write(bytes, { at: 0 }); ah.flush(); });
+  }
+
   let doneCount = done.reduce((s, b) => s + b, 0);
   const report = (force) => post({ type: 'progress', loaded: Math.min(total, doneCount * BLOCK), total, phase: 'stream' }, force);
 
@@ -184,7 +200,8 @@ async function streamMode(base, cutscenes) {
       const f = files[i];
       const s = Math.max(pos, f.off), e = Math.min(end, f.off + f.size);
       if (e <= s) continue;
-      const slice = bytes.subarray(s - pos, e - pos);
+      const ov = overrides.get(f.p);
+      const slice = ov ? ov.subarray(s - f.off, e - f.off) : bytes.subarray(s - pos, e - pos);
       jobs.push(withAccess(f.p, (ah) => ah.write(slice, { at: s - f.off })));
     }
     await Promise.all(jobs);
@@ -291,6 +308,7 @@ async function streamMode(base, cutscenes) {
   await Promise.all(fileLocks.values());
   state.close();
 
+  await markPatched();
   await writeText(dvd, '.complete', 'done');
   await wc.removeEntry('.mkw-stream');
   channel.postMessage({ type: 'all' });
@@ -343,7 +361,7 @@ async function classicExtract(base, archives) {
       if (type === 0x4c) { longName = td.decode(body.subarray(0, size)).replace(/\0.*$/s, ''); continue; }
       if (!(type === 0 || type === 0x30) || !size) { longName = null; continue; }
       name = (longName || name).replace(/^\.\//, ''); longName = null;
-      const data = body.subarray(0, size);
+      const data = overrides.get(name) || body.subarray(0, size);
       await withAccess(name, (ah) => { ah.truncate(0); ah.write(data, { at: 0 }); ah.flush(); });
     }
   }
@@ -351,17 +369,19 @@ async function classicExtract(base, archives) {
 
 self.onmessage = async (e) => {
   if (e.data?.type !== 'start') return;
-  const { base, cutscenes } = e.data;
+  const { base, cutscenes, patches } = e.data;
   try {
     if (navigator.storage.persist) { try { await navigator.storage.persist(); } catch {} }
     root = await navigator.storage.getDirectory();
     wc = await root.getDirectoryHandle('WiiCompiled', { create: true });
     dvd = await wc.getDirectoryHandle('dvd', { create: true });
+    await loadOverrides(base, patches);
 
     if (!(await streamMode(base, cutscenes))) {
       post({ type: 'status', text: 'Downloading game data…' });
       await classicExtract(base, cutscenes ? [CORE, VIDEO] : [CORE]);
       await writeConfig();
+      await markPatched();
       await writeText(dvd, '.complete', 'done');
       post({ type: 'ready' });
     }
