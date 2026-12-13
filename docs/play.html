@@ -32,9 +32,13 @@
       }
       const resp = await fetch(wasmUrl);
       if (!resp.ok) throw new Error('engine download failed: HTTP ' + resp.status);
-      boot.engineTotal = +resp.headers.get('content-length') || 116e6;
+      // Pages gzips the engine: Content-Length is then the compressed size, while the stream below
+      // counts unpacked bytes. Estimate the unpacked size from the measured ~4.75x gzip ratio.
+      const len = +resp.headers.get('content-length') || 0;
+      boot.engineTotal = !len ? 116e6 : resp.headers.get('content-encoding') ? len * 4.75 : len;
       const counted = resp.body.pipeThrough(new TransformStream({
         transform(chunk, ctl) { boot.engineLoaded += chunk.length; ctl.enqueue(chunk); },
+        flush() { boot.engineDownloaded = true; },
       }));
       return WebAssembly.compileStreaming(new Response(counted, { headers: { 'Content-Type': 'application/wasm' } }));
     })();
@@ -257,10 +261,15 @@
         stat = mb(dl.loaded) + ' / ' + mb(dl.total) + ' MB' + (dl.rate ? ' · ' + (dl.rate / 1048576).toFixed(1) + ' MB/s' : '');
       } else { f = 0.02; if (dl.status) setStep(dl.status); }
     } else if (!boot.engineReadyAt) {
-      const r = boot.engineCached ? 1 - Math.exp(-(performance.now() - boot.t0) / 1500) : boot.engineTotal ? boot.engineLoaded / boot.engineTotal : 0;
+      // The total can be an estimate (compressed download), so the download is done only once the
+      // stream has ended, not when the count passes it.
+      const r = boot.engineCached ? 1 - Math.exp(-(performance.now() - boot.t0) / 1500)
+        : boot.engineDownloaded ? 1 : boot.engineTotal ? Math.min(0.98, boot.engineLoaded / boot.engineTotal) : 0;
       f = 0.35 + 0.25 * r;
-      if (!boot.engineCached && boot.engineTotal) stat = mb(boot.engineLoaded) + ' / ' + mb(boot.engineTotal) + ' MB';
-      setStep(boot.engineCached || r >= 1 ? 'Compiling engine…' : 'Downloading engine…');
+      if (!boot.engineCached && !boot.engineDownloaded && boot.engineTotal) {
+        stat = mb(boot.engineLoaded) + ' / ' + mb(Math.max(boot.engineTotal, boot.engineLoaded)) + ' MB';
+      }
+      setStep(boot.engineCached || boot.engineDownloaded ? 'Compiling engine…' : 'Downloading engine…');
     } else {
       const m = BOOT_MILESTONES[stage - 1] || { at: 0.6, step: 'Starting threads…' };
       const next = BOOT_MILESTONES[stage]?.at ?? 0.99;
@@ -282,15 +291,38 @@
       else { const gaps = stamps.slice(1).map((v, i) => v - stamps[i]).sort((a, b) => a - b); resolve(1000 / gaps[gaps.length >> 1]); }
     };
     requestAnimationFrame(step);
-    setTimeout(() => resolve(60), 1000);
+    setTimeout(() => resolve(0), 1000); // no frames (background tab): unknown, not 60
   });
+
+  // Frame interpolation: on 90 Hz+ screens the engine draws in-between frames up to the refresh
+  // rate (the race itself still runs at 60). It only reads Config.toml, so set it there before
+  // launch. ?interp=0 turns it off; ?interp=N forces N fps.
+  async function setInterpolation(hz) {
+    const forced = params.get('interp');
+    const fps = forced !== null ? Math.max(0, Math.min(360, Math.round(+forced) || 0)) : hz >= 90 ? Math.min(360, hz) : 0;
+    const line = 'frame_interpolation_fps = ' + (fps > 60 ? fps : 0);
+    try {
+      const wc = await (await navigator.storage.getDirectory()).getDirectoryHandle('WiiCompiled');
+      const handle = await wc.getFileHandle('Config.toml');
+      const text = await (await handle.getFile()).text();
+      const next = /^frame_interpolation_fps\s*=.*$/m.test(text) ? text.replace(/^frame_interpolation_fps\s*=.*$/m, line)
+        : /^\[video\][ \t]*$/m.test(text) ? text.replace(/^\[video\][ \t]*$/m, '[video]\n' + line)
+        : text + '\n[video]\n' + line + '\n';
+      if (next !== text) {
+        const w = await handle.createWritable();
+        await w.write(next);
+        await w.close();
+      }
+    } catch (err) { console.warn('[boot] could not set frame interpolation:', err); }
+  }
 
   async function launch(hzPromise) {
     launched = true;
     const savedHz = +localStorage.getItem('mkwDisplayHz');
-    hzPromise.then((hz) => localStorage.setItem('mkwDisplayHz', String(Math.round(hz))));
-    const [hz] = await Promise.all([savedHz || hzPromise, boot.engine, boot.assets]);
+    hzPromise.then((hz) => { if (hz >= 30) localStorage.setItem('mkwDisplayHz', String(Math.round(hz))); });
+    const [hz] = await Promise.all([savedHz || hzPromise.then((h) => h || 60), boot.engine, boot.assets]);
     window.mkwDisplayHz = params.get('interp') === '0' ? 60 : Math.round(hz);
+    await setInterpolation(window.mkwDisplayHz);
     console.log('[boot] engine ready ' + Math.round(boot.engineReadyAt - boot.t0) + ' ms after page start; display ~' + window.mkwDisplayHz + ' Hz');
 
     const script = document.createElement('script');
