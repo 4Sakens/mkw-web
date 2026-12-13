@@ -49,7 +49,9 @@
     boot.assets = Promise.all(blobs.map((b) => fetch('blobs/' + b + '.bin').then((r) => r.arrayBuffer()).catch(() => {})));
   })();
 </script>
-<link rel="modulepreload" href="loader.js">
+<!-- Bump ?v= with loader.js/dl-worker.js changes: the service worker can serve an old script for one
+     visit, and an old loader with a new page breaks the boot. -->
+<link rel="modulepreload" href="loader.js?v=3">
 <style>
   :root {
     color-scheme: dark;
@@ -157,6 +159,30 @@
   Object.defineProperty(document, 'title', { configurable: true, get: () => 'MKW Web Port', set: () => {} });
   window.mkwTrace = new URLSearchParams(location.search).has('trace'); // ?trace: timestamp engine logs (ms since page start)
 
+  // WASD steers like the arrow keys. Registered before the engine's own key listeners (capture
+  // phase on window), so the engine only ever sees the arrow key.
+  const WASD = {
+    KeyW: { code: 'ArrowUp', key: 'ArrowUp', keyCode: 38 },
+    KeyA: { code: 'ArrowLeft', key: 'ArrowLeft', keyCode: 37 },
+    KeyS: { code: 'ArrowDown', key: 'ArrowDown', keyCode: 40 },
+    KeyD: { code: 'ArrowRight', key: 'ArrowRight', keyCode: 39 },
+  };
+  for (const type of ['keydown', 'keyup']) {
+    window.addEventListener(type, (e) => {
+      const to = WASD[e.code];
+      if (!to || e.ctrlKey || e.metaKey || e.altKey) return;
+      e.stopImmediatePropagation();
+      e.preventDefault();
+      const ev = new KeyboardEvent(type, { ...to, which: to.keyCode, location: 0, repeat: e.repeat, shiftKey: e.shiftKey, bubbles: true, cancelable: true });
+      // Older engines read keyCode/which, which the constructor may leave at 0.
+      if (ev.keyCode !== to.keyCode) {
+        Object.defineProperty(ev, 'keyCode', { get: () => to.keyCode });
+        Object.defineProperty(ev, 'which', { get: () => to.keyCode });
+      }
+      e.target.dispatchEvent(ev);
+    }, true);
+  }
+
   var Module = {
     canvas: document.getElementById('canvas'),
     print: (text) => { window.mkwEngineLog?.(text); console.log(window.mkwTrace ? Math.round(performance.now()) + ' ' + text : text); },
@@ -184,7 +210,7 @@
 </script>
 
 <script type="module">
-  import { isGameDataReady, startGameData } from './loader.js';
+  import { isGameDataReady, startGameData, applyGamePatches } from './loader.js?v=3';
 
   const boot = window.mkwBoot;
   const params = new URLSearchParams(location.search);
@@ -348,7 +374,7 @@
     if (boot.pending) { setStep('Setting up…'); return; } // the service worker is about to reload this page
     tick();
     const hz = measureDisplayHz();
-    if (await isGameDataReady()) return launch(hz);
+    if (await isGameDataReady()) { await applyGamePatches(); return launch(hz); }
 
     // Not fully downloaded: the worker gets the game bootable fast, then keeps downloading while you play.
     // ?cutscenes=1 also fetches the 1.8 GB cutscene archive afterwards (used from the next launch).
