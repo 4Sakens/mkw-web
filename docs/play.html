@@ -159,10 +159,11 @@
   Object.defineProperty(document, 'title', { configurable: true, get: () => 'MKW Web Port', set: () => {} });
   window.mkwTrace = new URLSearchParams(location.search).has('trace'); // ?trace: timestamp engine logs (ms since page start)
 
-  // WASD steers like the arrow keys. Registered before the engine's own key listeners (capture
-  // phase on window), so the engine only ever sees the arrow key.
+  // WASD: W accelerates (the X key, i.e. the Wii A button), A/S/D act like the arrow keys.
+  // Registered before the engine's own key listeners (capture phase on window), so the engine only
+  // ever sees the translated key.
   const WASD = {
-    KeyW: { code: 'ArrowUp', key: 'ArrowUp', keyCode: 38 },
+    KeyW: { code: 'KeyX', key: 'x', keyCode: 88 },
     KeyA: { code: 'ArrowLeft', key: 'ArrowLeft', keyCode: 37 },
     KeyS: { code: 'ArrowDown', key: 'ArrowDown', keyCode: 40 },
     KeyD: { code: 'ArrowRight', key: 'ArrowRight', keyCode: 39 },
