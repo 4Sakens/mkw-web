@@ -4,73 +4,169 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MKW Web Port</title>
+<meta name="theme-color" content="#07060f">
 <script src="coi-register.js"></script>
+<script>
+  // ── Boot: start the heavy work the instant the page parses, before any UI or checks. ──
+  // The engine (≈116 MB WASM) is fetched and compiled in parallel with the game-data setup,
+  // the refresh-rate probe and the data-blob warmup.
+  (function () {
+    const params = new URLSearchParams(location.search);
+    const variant = params.get('build') === 'safe' ? 'WiiCompiled-safe' : 'WiiCompiled';
+    const boot = window.mkwBoot = { variant, engineLoaded: 0, engineTotal: 0, engineCached: false, t0: performance.now() };
+    // Without isolation the page is about to reload under the service worker; don't start a download that will be thrown away.
+    if (!self.crossOriginIsolated && navigator.serviceWorker) { boot.pending = true; return; }
+
+    const js = document.createElement('link');
+    js.rel = 'preload'; js.as = 'script'; js.href = 'play/' + variant + '.js';
+    document.head.appendChild(js);
+
+    const wasmUrl = new URL('play/' + variant + '.wasm', location.href).href;
+    boot.engine = (async () => {
+      let cached = false;
+      try { cached = !!(await caches.match(wasmUrl)); } catch {}
+      boot.engineCached = cached;
+      if (cached) {
+        // Straight from Cache Storage: let the browser stream-compile (and reuse its code cache) untouched.
+        return WebAssembly.compileStreaming(fetch(wasmUrl));
+      }
+      const resp = await fetch(wasmUrl);
+      if (!resp.ok) throw new Error('engine download failed: HTTP ' + resp.status);
+      boot.engineTotal = +resp.headers.get('content-length') || 116e6;
+      const counted = resp.body.pipeThrough(new TransformStream({
+        transform(chunk, ctl) { boot.engineLoaded += chunk.length; ctl.enqueue(chunk); },
+      }));
+      return WebAssembly.compileStreaming(new Response(counted, { headers: { 'Content-Type': 'application/wasm' } }));
+    })();
+    boot.engine.then(() => { boot.engineReadyAt = performance.now(); }, () => {});
+
+    // Data blobs the engine pulls with synchronous XHRs at startup: warm them into the SW cache in parallel.
+    const blobs = ['StaticR', '_text', '_data', '_rodata', '_init', '_sdata', '_sdata2', '_ctors', '_dtors', 'extab', 'extabindex'];
+    boot.assets = Promise.all(blobs.map((b) => fetch('blobs/' + b + '.bin').then((r) => r.arrayBuffer()).catch(() => {})));
+  })();
+</script>
 <link rel="modulepreload" href="loader.js">
 <style>
-  :root { color-scheme: light dark; --fg: #e8e8e6; --muted: #8d8d88; --line: #2c2c29; }
+  :root {
+    color-scheme: dark;
+    --ink: #07060f;
+    --fg: #f4f2ff;
+    --muted: #a9a5c4;
+    --hot: #ff2e88;
+    --sun: #ffb431;
+    --cool: #27e1ff;
+    --go: #3dff8f;
+    --line: rgb(255 255 255 / 12%);
+  }
   html, body { height: 100%; }
-  body { margin: 0; overflow: hidden; background: #000; color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
+  body { margin: 0; overflow: hidden; background: #000; color: var(--fg); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
   .stage { position: fixed; inset: 0; background: #000; display: flex; align-items: center; justify-content: center; }
-  canvas { width: min(100vw, calc(100vh * 854 / 480)); height: min(100vh, calc(100vw * 480 / 854)); display: block; outline: none; }
+  canvas#canvas { width: min(100vw, calc(100vh * 854 / 480)); height: min(100vh, calc(100vw * 480 / 854)); display: block; outline: none; }
   #fullscreen { position: absolute; top: 8px; right: 8px; padding: 4px 10px; font: inherit; color: var(--fg); background: rgb(0 0 0 / 55%); border: 1px solid var(--line); border-radius: 4px; cursor: pointer; opacity: .35; }
   #fullscreen:hover { opacity: 1; }
-  #status { position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%); padding: 4px 12px; color: var(--muted); background: rgb(0 0 0 / 60%); border-radius: 4px; font-variant-numeric: tabular-nums; pointer-events: none; }
-  #status[hidden] { display: none; }
 
-  /* Download overlay */
-  #dl-overlay { position: fixed; inset: 0; background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 100; gap: 12px; padding: 16px; }
-  #dl-overlay[hidden] { display: none; }
-  #dl-overlay h2 { margin: 0; font-size: 18px; color: var(--fg); }
-  #dl-overlay p { margin: 0; color: var(--muted); font-size: 13px; text-align: center; max-width: 400px; }
-  #dl-progress { width: min(400px, 80vw); height: 8px; accent-color: #6f9ef0; }
-  #dl-status { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; }
-  #dl-error { color: #f66; font-size: 13px; max-width: 400px; text-align: center; }
-  #dl-error[hidden] { display: none; }
-  #dl-retry { font: inherit; padding: 6px 16px; border: 1px solid var(--line); border-radius: 6px; background: var(--fg); color: #000; cursor: pointer; }
-  #dl-retry[hidden] { display: none; }
-  #dl-choices { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; }
-  #dl-choices[hidden] { display: none; }
-  .dl-btn { font: inherit; padding: 8px 20px; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; text-align: center; }
-  .dl-btn-primary { background: var(--fg); color: #000; }
-  .dl-btn-secondary { background: transparent; color: var(--fg); }
-  .dl-btn small { display: block; font-size: 11px; opacity: .7; }
+  /* ── Loading screen ── */
+  #loader { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: var(--ink);
+            transition: opacity .5s ease, transform .6s cubic-bezier(.6,0,.2,1); }
+  #loader.leaving { opacity: 0; transform: scale(1.15); pointer-events: none; }
+  #loader[hidden] { display: none; }
+  .panel { width: min(520px, 88vw); display: flex; flex-direction: column; align-items: center; gap: 24px; text-align: center; }
+
+  .logo { margin: 0; line-height: .86; font-weight: 900; font-style: italic; letter-spacing: -.02em; text-transform: uppercase;
+          font-size: clamp(46px, 11vw, 92px); transform: skewX(-8deg); user-select: none; }
+  .logo span { display: block; background: linear-gradient(180deg, #fff 0%, #ffe3f1 38%, var(--hot) 62%, #8a1cff 100%);
+               -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .logo small { display: block; font-size: .26em; letter-spacing: .5em; margin-top: .55em; padding-left: .5em; color: var(--cool); font-style: normal; font-weight: 700; }
+
+  /* Start lights */
+  .lights { display: flex; gap: 12px; padding: 10px 14px; border-radius: 14px; background: #0d0c18; border: 1px solid var(--line);
+            box-shadow: inset 0 2px 8px rgb(0 0 0 / 70%); }
+  .light { width: 22px; height: 22px; border-radius: 50%; background: #2a1420; box-shadow: inset 0 -3px 6px rgb(0 0 0 / 60%); transition: background .18s, box-shadow .18s; }
+  .light.on { background: radial-gradient(circle at 40% 35%, #ff9a9a, #ff2341 55%, #a0001c); box-shadow: 0 0 16px #ff2341, inset 0 -3px 6px rgb(0 0 0 / 30%); }
+  .lights.go .light { background: radial-gradient(circle at 40% 35%, #c9ffd9, var(--go) 55%, #00a34a); box-shadow: 0 0 20px var(--go); }
+
+  /* Progress */
+  .rail { position: relative; width: 100%; height: 8px; border-radius: 8px; background: #191729; overflow: hidden; box-shadow: inset 0 1px 3px rgb(0 0 0 / 80%); }
+  .fill { position: absolute; inset: 0 auto 0 0; width: 0%; border-radius: 8px; background: linear-gradient(90deg, #8a1cff, var(--hot) 55%, var(--sun)); transition: width .25s linear; }
+  .fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgb(255 255 255 / 45%), transparent);
+                 background-size: 60px 100%; animation: sheen 1s linear infinite; }
+  @keyframes sheen { from { background-position: -60px 0; } to { background-position: 400px 0; } }
+  .readout { display: flex; justify-content: space-between; align-items: baseline; width: 100%; margin-top: -14px; gap: 12px; }
+  .pct { font-size: 32px; font-weight: 900; font-style: italic; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+  .pct small { font-size: .5em; color: var(--muted); margin-left: 2px; }
+  .stat { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; text-align: right; }
+  .step { min-height: 20px; margin-top: -10px; color: var(--cool); font-weight: 600; letter-spacing: .04em; text-transform: uppercase; font-size: 12px; }
+
+  .btn { font: inherit; font-weight: 700; padding: 10px 20px; border-radius: 10px; cursor: pointer; color: var(--fg); border: 1px solid var(--line); background: rgb(255 255 255 / 6%); }
+  .btn:focus-visible { outline: 2px solid var(--cool); outline-offset: 2px; }
+  .err { color: #ff6b8a; font-size: 13px; max-width: 440px; }
+  [hidden] { display: none !important; }
+
+  .go-burst { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; font-weight: 900; font-style: italic;
+              font-size: clamp(80px, 22vw, 220px); color: var(--go); text-shadow: 0 6px 0 #00592a; opacity: 0; transform: scale(.4) skewX(-10deg); }
+  #loader.leaving .go-burst { animation: burst .7s cubic-bezier(.2,1.4,.4,1) forwards; }
+  @keyframes burst { 40% { opacity: 1; transform: scale(1.05) skewX(-10deg); } 100% { opacity: 0; transform: scale(1.6) skewX(-10deg); } }
+
+  /* In-game download badge (rest of the game downloads while you play) */
+  #dl-badge { position: fixed; left: 10px; bottom: 10px; z-index: 50; display: flex; align-items: center; gap: 8px; padding: 5px 10px 5px 8px;
+              border-radius: 999px; background: rgb(7 6 15 / 72%); border: 1px solid var(--line); color: var(--muted);
+              font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; transition: opacity .4s; }
+  #dl-badge .bar { width: 60px; height: 4px; border-radius: 4px; background: #262338; overflow: hidden; }
+  #dl-badge .bar i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--hot), var(--sun)); }
+  #dl-badge.busy { color: var(--fg); }
+  #dl-badge.done { opacity: 0; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .fill::after { animation: none; }
+    #loader.leaving { transform: none; }
+  }
 </style>
 </head>
 <body>
 
-<!-- Download overlay (shown on first visit while game data is fetched) -->
-<div id="dl-overlay" hidden>
-  <h2>MKW Web Port</h2>
-  <p>First-time setup — download game data to play in your browser. Files are stored locally so you only download once.</p>
-  <div id="dl-choices">
-    <button class="dl-btn dl-btn-primary" id="dl-skip-videos">Play without cutscenes<small>~817 MB — faster</small></button>
-    <button class="dl-btn dl-btn-secondary" id="dl-all">Download everything<small>~2.5 GB — includes cutscenes</small></button>
+<div id="loader" role="status" aria-live="polite">
+  <div class="panel">
+    <h1 class="logo"><span>MKW</span><small>Web Port</small></h1>
+    <div class="lights" id="lights" aria-hidden="true">
+      <i class="light"></i><i class="light"></i><i class="light"></i><i class="light"></i><i class="light"></i>
+    </div>
+    <div class="rail" aria-hidden="true"><div class="fill" id="fill"></div></div>
+    <div class="readout">
+      <div class="pct"><span id="pct">0</span><small>%</small></div>
+      <div class="stat" id="stat">&nbsp;</div>
+    </div>
+    <div class="step" id="step">Warming up the engine…</div>
+    <div class="err" id="dl-error" hidden></div>
+    <button class="btn" id="dl-retry" hidden>Retry</button>
   </div>
-  <progress id="dl-progress" value="0" max="1" hidden></progress>
-  <div id="dl-status" hidden>Preparing…</div>
-  <div id="dl-error" hidden></div>
-  <button id="dl-retry" hidden>Retry</button>
+  <div class="go-burst" aria-hidden="true">GO!</div>
 </div>
+
+<div id="dl-badge" hidden><span class="bar"><i id="dl-badge-bar"></i></span><span id="dl-badge-text"></span></div>
 
 <div class="stage" id="stage">
   <canvas id="canvas" width="854" height="480" tabindex="0"></canvas>
   <button id="fullscreen" type="button" title="Full screen (Esc to leave)">Full screen</button>
-  <div id="status">Loading&hellip;</div>
 </div>
 
 <script>
-  const statusLine = document.getElementById('status');
-  const setStatus = (text, visible) => { statusLine.textContent = text; statusLine.hidden = !visible; };
-
   if (!self.crossOriginIsolated) console.warn('NOT crossOriginIsolated: threads will not work');
+  window.mkwTrace = new URLSearchParams(location.search).has('trace'); // ?trace: timestamp engine logs (ms since page start)
 
   var Module = {
     canvas: document.getElementById('canvas'),
-    print: (text) => console.log(text),
-    printErr: (text) => console.warn(text),
-    setStatus: (text) => { if (text) setStatus(text, true); },
-    onAbort: (what) => { console.error('ABORT:', what); setStatus('The game stopped. Reload the page to restart.', true); },
-    monitorRunDependencies: (left) => { if (left) setStatus('Loading (' + left + ')…', true); else setStatus('', false); },
+    print: (text) => { window.mkwEngineLog?.(text); console.log(window.mkwTrace ? Math.round(performance.now()) + ' ' + text : text); },
+    printErr: (text) => { window.mkwEngineLog?.(text); console.warn(window.mkwTrace ? Math.round(performance.now()) + ' ' + text : text); },
+    setStatus: () => {},
+    onAbort: (what) => { console.error('ABORT:', what); window.mkwLoaderFail?.('The game stopped. Reload the page to restart.'); },
+    // Hand the engine the module that has been compiling since the page started.
+    instantiateWasm(imports, done) {
+      window.mkwBoot.engine
+        .then((mod) => WebAssembly.instantiate(mod, imports).then((inst) => done(inst, mod)))
+        .catch((err) => { console.error('[boot] instantiate failed', err); Module.onAbort(String(err)); });
+      return {};
+    },
+    onRuntimeInitialized() { window.mkwRuntimeReady?.(); },
   };
   const canvasEl = document.getElementById('canvas');
   canvasEl.addEventListener('click', () => canvasEl.focus());
@@ -84,87 +180,171 @@
 </script>
 
 <script type="module">
-  import { isGameDataReady, downloadGameData, TOTAL_BYTES } from './loader.js';
+  import { isGameDataReady, startGameData } from './loader.js';
 
-  const mib = (n) => (n / 1048576).toFixed(0);
+  const boot = window.mkwBoot;
+  const params = new URLSearchParams(location.search);
+  const $ = (id) => document.getElementById(id);
+  const loader = $('loader');
+  const lights = [...document.querySelectorAll('.light')];
+  const mb = (n) => (n / 1048576).toFixed(0);
 
-  function launchGame() {
-    const variant = new URLSearchParams(location.search).get('build') === 'safe' ? 'WiiCompiled-safe' : 'WiiCompiled';
-    const measureDisplayHz = () => new Promise((resolve) => {
-      const stamps = [];
-      const tick = (t) => {
-        stamps.push(t);
-        if (stamps.length < 40) requestAnimationFrame(tick);
-        else {
-          const gaps = stamps.slice(1).map((v, i) => v - stamps[i]).sort((a, b) => a - b);
-          resolve(1000 / gaps[gaps.length >> 1]);
-        }
-      };
-      requestAnimationFrame(tick);
-      setTimeout(() => resolve(60), 2000);
+  // ── Loader UI ──
+  let shown = 0;
+  function setProgress(frac, stat) {
+    frac = Math.max(shown, Math.min(1, frac)); shown = frac;
+    $('fill').style.width = (frac * 100).toFixed(2) + '%';
+    $('pct').textContent = Math.floor(frac * 100);
+    if (stat !== undefined) $('stat').innerHTML = stat || '&nbsp;';
+  }
+  const setStep = (t) => { $('step').textContent = t; };
+  const light = (n) => lights.forEach((l, i) => l.classList.toggle('on', i < n));
+  window.mkwLoaderFail = (msg) => { $('dl-error').textContent = msg; $('dl-error').hidden = false; setStep('Stopped'); };
+
+  // ── Download state (shared by the loader and the in-game badge) ──
+  const dl = { active: false, ready: false, phase: '', loaded: 0, total: 0, rate: 0, waiting: 0, status: '' };
+  let rateT = 0, rateB = 0;
+  function onProgress(loaded, total, phase) {
+    const now = performance.now();
+    if (phase !== 'prepare') {
+      if (!rateT || phase !== dl.phase) { rateT = now; rateB = loaded; }
+      else if (now - rateT > 500) { const inst = (loaded - rateB) / ((now - rateT) / 1000); dl.rate = dl.rate ? dl.rate * 0.7 + inst * 0.3 : inst; rateT = now; rateB = loaded; }
+    }
+    Object.assign(dl, { loaded, total, phase });
+    updateBadge();
+  }
+  function updateBadge() {
+    const badge = $('dl-badge');
+    if (!dl.active || !dl.ready || dl.phase === 'prepare') return;
+    badge.hidden = false;
+    const pct = dl.total ? Math.floor((dl.loaded / dl.total) * 100) : 0;
+    $('dl-badge-bar').style.width = pct + '%';
+    badge.classList.toggle('busy', dl.waiting > 0);
+    $('dl-badge-text').textContent = (dl.waiting > 0 ? 'Loading… ' : 'Downloading rest of game ') + pct + '%' +
+      (dl.rate > 0 ? ' · ' + (dl.rate / 1048576).toFixed(1) + ' MB/s' : '');
+  }
+
+  // ── Engine boot milestones (the game renders on a worker thread, so the page reads its logs) ──
+  const BOOT_MILESTONES = [
+    { match: 'Aurora initializing', at: 0.62, step: 'Starting graphics…' },
+    { match: 'Seeded pipeline cache', at: 0.66, step: 'Warming shader cache…' },
+    { match: 'using managed NAND root', at: 0.70, step: 'Reading game disc…' },
+    { match: 'disc index:', at: 0.86, step: 'Loading race data…' },
+    { match: '[Rel] Load Module', at: 1, step: 'Lights out…', visible: true },
+  ];
+  let stage = 0, stageAt = 0, gameVisible, runtimeReady = false;
+  const gameVisiblePromise = new Promise((r) => { gameVisible = r; });
+  window.mkwRuntimeReady = () => { runtimeReady = true; };
+  window.mkwEngineLog = (text) => {
+    for (let i = stage; i < BOOT_MILESTONES.length; i++) {
+      if (text.includes(BOOT_MILESTONES[i].match)) {
+        stage = i + 1; stageAt = performance.now();
+        if (BOOT_MILESTONES[i].visible) gameVisible();
+        break;
+      }
+    }
+  };
+
+  // Progress: game data setup 0–35%, engine download/compile 35–60%, engine boot 60–100%.
+  let launched = false;
+  let raf;
+  function tick() {
+    let f = 0, stat = '';
+    if (!launched) {
+      if (dl.phase === 'prepare') { f = 0.35 * dl.loaded / dl.total; setStep('Preparing game files…'); }
+      else if (dl.phase === 'classic') {
+        f = 0.35 * dl.loaded / dl.total; setStep('Downloading game data…');
+        stat = mb(dl.loaded) + ' / ' + mb(dl.total) + ' MB' + (dl.rate ? ' · ' + (dl.rate / 1048576).toFixed(1) + ' MB/s' : '');
+      } else { f = 0.02; if (dl.status) setStep(dl.status); }
+    } else if (!boot.engineReadyAt) {
+      const r = boot.engineCached ? 1 - Math.exp(-(performance.now() - boot.t0) / 1500) : boot.engineTotal ? boot.engineLoaded / boot.engineTotal : 0;
+      f = 0.35 + 0.25 * r;
+      if (!boot.engineCached && boot.engineTotal) stat = mb(boot.engineLoaded) + ' / ' + mb(boot.engineTotal) + ' MB';
+      setStep(boot.engineCached || r >= 1 ? 'Compiling engine…' : 'Downloading engine…');
+    } else {
+      const m = BOOT_MILESTONES[stage - 1] || { at: 0.6, step: 'Starting threads…' };
+      const next = BOOT_MILESTONES[stage]?.at ?? 0.99;
+      f = m.at + (next - m.at) * 0.85 * (1 - Math.exp(-(performance.now() - (stageAt || performance.now())) / 2500));
+      setStep(m.step);
+      if (dl.waiting > 0 && dl.rate) stat = 'Streaming game data · ' + (dl.rate / 1048576).toFixed(1) + ' MB/s';
+    }
+    light(1 + Math.min(4, Math.floor(f * 5)));
+    setProgress(f, stat);
+    raf = requestAnimationFrame(tick);
+  }
+
+  // ── Refresh rate: reuse the last measurement so nothing waits on the probe ──
+  const measureDisplayHz = () => new Promise((resolve) => {
+    const stamps = [];
+    const step = (t) => {
+      stamps.push(t);
+      if (stamps.length < 24) requestAnimationFrame(step);
+      else { const gaps = stamps.slice(1).map((v, i) => v - stamps[i]).sort((a, b) => a - b); resolve(1000 / gaps[gaps.length >> 1]); }
+    };
+    requestAnimationFrame(step);
+    setTimeout(() => resolve(60), 1000);
+  });
+
+  async function launch(hzPromise) {
+    launched = true;
+    const savedHz = +localStorage.getItem('mkwDisplayHz');
+    hzPromise.then((hz) => localStorage.setItem('mkwDisplayHz', String(Math.round(hz))));
+    const [hz] = await Promise.all([savedHz || hzPromise, boot.engine, boot.assets]);
+    window.mkwDisplayHz = params.get('interp') === '0' ? 60 : Math.round(hz);
+    console.log('[boot] engine ready ' + Math.round(boot.engineReadyAt - boot.t0) + ' ms after page start; display ~' + window.mkwDisplayHz + ' Hz');
+
+    const script = document.createElement('script');
+    script.src = 'play/' + boot.variant + '.js';
+    script.onerror = () => window.mkwLoaderFail('Could not load the game engine. Check your connection and reload.');
+    document.body.appendChild(script);
+
+    await new Promise((resolve) => {
+      gameVisiblePromise.then(resolve);
+      const poll = setInterval(() => { if (runtimeReady) { clearInterval(poll); setTimeout(resolve, 15000); } }, 100);
     });
-    measureDisplayHz().then((hz) => {
-      const params = new URLSearchParams(location.search);
-      window.mkwDisplayHz = params.get('interp') === '0' ? 60 : Math.round(hz);
-      console.log('[page] display refresh ~' + window.mkwDisplayHz + ' Hz');
-      console.log('[page] loading play/' + variant + '.js');
-      const script = document.createElement('script');
-      script.src = 'play/' + variant + '.js';
-      document.body.appendChild(script);
-    });
+    cancelAnimationFrame(raf);
+    light(5); setProgress(1, ''); setStep('Go!');
+    console.log('[boot] game visible ' + Math.round(performance.now() - boot.t0) + ' ms after page start');
+    $('lights').classList.add('go');
+    await new Promise((r) => setTimeout(r, 260));
+    loader.classList.add('leaving');
+    canvasEl.focus();
+    setTimeout(() => { loader.hidden = true; updateBadge(); }, 700);
   }
 
   async function run() {
-    const ready = await isGameDataReady();
-    if (ready) {
-      console.log('[loader] game data present in OPFS, launching');
-      launchGame();
-      return;
-    }
+    if (boot.pending) { setStep('Setting up…'); return; } // the service worker is about to reload this page
+    tick();
+    const hz = measureDisplayHz();
+    if (await isGameDataReady()) return launch(hz);
 
-    // Show download overlay
-    const overlay = document.getElementById('dl-overlay');
-    const progress = document.getElementById('dl-progress');
-    const dlStatus = document.getElementById('dl-status');
-    const dlError = document.getElementById('dl-error');
-    const retryBtn = document.getElementById('dl-retry');
-    const choices = document.getElementById('dl-choices');
-    overlay.hidden = false;
-
-    let skipVideos = false;
-
-    async function doDownload() {
-      choices.hidden = true;
-      progress.hidden = false;
-      dlStatus.hidden = false;
-      dlError.hidden = true;
-      retryBtn.hidden = true;
-      progress.value = 0;
-      dlStatus.textContent = 'Starting download…';
-
+    // Not fully downloaded: the worker gets the game bootable fast, then keeps downloading while you play.
+    // ?cutscenes=1 also fetches the 1.8 GB cutscene archive afterwards (used from the next launch).
+    const start = async () => {
+      $('dl-error').hidden = true; $('dl-retry').hidden = true;
+      dl.active = true;
+      const t0 = performance.now();
       try {
-        await downloadGameData((loaded, total, archiveName) => {
-          progress.value = loaded / total;
-          dlStatus.textContent = mib(loaded) + ' / ' + mib(total) + ' MB' +
-            (archiveName ? ' — ' + archiveName : '');
-        }, { skipVideos, onStatus: (msg) => { if (msg) dlStatus.textContent = msg; } });
-
-        dlStatus.textContent = 'Download complete! Launching game…';
-        await new Promise((r) => setTimeout(r, 500));
-        overlay.hidden = true;
-        launchGame();
+        await startGameData({
+          onStatus: (t) => { dl.status = t; },
+          onProgress,
+          onWaiting: (n) => { dl.waiting = n; updateBadge(); },
+          onDone: () => { dl.loaded = dl.total; updateBadge(); $('dl-badge').classList.add('done'); console.log('[boot] all game data downloaded'); },
+          onError: (err) => {
+            console.error('[loader] download failed:', err);
+            if (launched) { $('dl-badge-text').textContent = 'Download paused — reload to resume'; }
+          },
+        }, { cutscenes: params.get('cutscenes') === '1' });
+        dl.ready = true;
+        console.log('[boot] game data ready to play in ' + Math.round(performance.now() - t0) + ' ms');
+        await launch(hz);
       } catch (err) {
-        console.error('[loader] download failed:', err);
-        dlError.textContent = 'Download failed: ' + (err.message || err) + '. Check your connection and try again.';
-        dlError.hidden = false;
-        retryBtn.hidden = false;
-        dlStatus.textContent = 'Stopped.';
+        window.mkwLoaderFail('Download failed: ' + (err.message || err) + '. Check your connection and try again.');
+        $('dl-retry').hidden = false;
       }
-    }
-
-    document.getElementById('dl-skip-videos').addEventListener('click', () => { skipVideos = true; doDownload(); });
-    document.getElementById('dl-all').addEventListener('click', () => { skipVideos = false; doDownload(); });
-    retryBtn.addEventListener('click', doDownload);
+    };
+    $('dl-retry').onclick = start;
+    start();
   }
 
   run();
