@@ -8,6 +8,9 @@ Wiicompiled/
 
 # Game ROM files (user must supply their own)
 game/
+# Release archives (CI downloads these into the Pages artifact; local copies are for testing only)
+docs/gamedata/
+.claude/
 
 # Browser profile
 web/brave-profile/
