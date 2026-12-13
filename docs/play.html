@@ -72,11 +72,9 @@
   #loader[hidden] { display: none; }
   .panel { width: min(520px, 88vw); display: flex; flex-direction: column; align-items: center; gap: 24px; text-align: center; }
 
-  .logo { margin: 0; line-height: .86; font-weight: 900; font-style: italic; letter-spacing: -.02em; text-transform: uppercase;
-          font-size: clamp(46px, 11vw, 92px); transform: skewX(-8deg); user-select: none; }
-  .logo span { display: block; background: linear-gradient(180deg, #fff 0%, #ffe3f1 38%, var(--hot) 62%, #8a1cff 100%);
-               -webkit-background-clip: text; background-clip: text; color: transparent; }
-  .logo small { display: block; font-size: .26em; letter-spacing: .5em; margin-top: .55em; padding-left: .5em; color: var(--cool); font-style: normal; font-weight: 700; }
+  .logo { margin: 0; line-height: 1; font-weight: 700; font-size: clamp(40px, 9vw, 72px); color: var(--fg); user-select: none; }
+  .logo span { display: block; }
+  .logo small { display: block; font-size: .3em; font-weight: 400; margin-top: .3em; color: var(--muted); }
 
   /* Start lights */
   .lights { display: flex; gap: 12px; padding: 10px 14px; border-radius: 14px; background: #0d0c18; border: 1px solid var(--line);
@@ -151,6 +149,8 @@
 
 <script>
   if (!self.crossOriginIsolated) console.warn('NOT crossOriginIsolated: threads will not work');
+  // The engine renames the tab to its build name ("WiiCompiled"); keep the site's own title.
+  Object.defineProperty(document, 'title', { configurable: true, get: () => 'MKW Web Port', set: () => {} });
   window.mkwTrace = new URLSearchParams(location.search).has('trace'); // ?trace: timestamp engine logs (ms since page start)
 
   var Module = {
